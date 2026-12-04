@@ -1,0 +1,42 @@
+datasets:
+- identifier: sen2
+  store: stac-store
+  data_id: sentinel-2-l2a
+  open_params:
+    time_range: &id001
+    - '2020-03-01'
+    - '2020-12-31'
+    bbox: [4015480, 3274360, 4025480, 3284360]
+    spatial_res: 10
+    crs: "EPSG:3035"
+    asset_names:
+    - B02
+    - B03
+    - B04
+    - B08
+    - B11
+    - B12
+    - SCL
+- identifier: crop_class
+  store: crop_store
+  data_id: ftp/jrc-opendata/EUCROPMAP/2022/EU_CropMap_22_v1_stratum_EU27-HR.tif
+  grid_mapping: sen2
+
+  
+data_stores:
+- identifier: storage
+  store_id: file
+  store_params:
+    root: bucket/design_cube
+- identifier: stac-store
+  store_id: stac-cdse-ardc
+  store_params:
+    key: 'OX94JKCFEF1PLNVNAU2J'
+    secret: 'ceucxUr3s8yNhaP8k3g0FnQERKgm8SUfd9TdSFrF'
+- identifier: crop_store
+  store_id: https
+  store_params: 
+    root: jeodpp.jrc.ec.europa.eu
+
+ 
+   
