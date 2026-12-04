@@ -1,459 +1,342 @@
-# Complexity-Guided Multi-Resolution Sentinel-2 Data Cube
-
-**A prototype for allocating spatial resolution according to local
-Earth-observation complexity, and evaluating the resulting
-representation with a U-Net crop-classification experiment.**
-
-------------------------------------------------------------------------
-
-## 1. What is this project?
-
-Satellite data cubes store observations across **space, time and
-spectral bands**. A conventional Sentinel-2 cube usually keeps one
-spatial resolution across the entire study area. However, not every
-location contains the same amount of information.
-
-For example:
-
--   A visually homogeneous agricultural field may not need the same
-    spatial detail as a heterogeneous area with field boundaries, mixed
-    vegetation or fine spatial patterns.
--   Keeping every pixel at 10 m can create a large data volume, even in
-    areas where a coarser representation may be sufficient.
--   Using one coarse resolution everywhere can remove useful spatial
-    information from complex areas.
-
-This project explores a **complexity-guided multi-resolution
-Earth-observation (EO) cube**. It estimates the complexity of local
-spatial windows and assigns one of three target resolutions:
-
-  Complexity class     Target resolution   Aggregation factor from 10 m
-  ------------------ ------------------- ------------------------------
-  High                              80 m            8 × 8 native pixels
-  Medium                           160 m          16 × 16 native pixels
-  Low                              320 m          32 × 32 native pixels
-
-The current implementation is a prototype. The resolution allocation is
-based on exploratory complexity indicators and should ultimately be
-validated against downstream task performance.
+<div align="center">
 
-## 2. Understand the 3D EO data cube
+# Complexity-Guided Multi-Resolution Sentinel-2 Data Cube (CG-MREC)
 
-A Sentinel-2 time series can be represented as a three-dimensional array
-for one spectral band:
+**Adaptive spatial resolution allocation for machine-learning-ready Earth observation data**
 
-\[ X `\in `{=tex}`\mathbb{R}`{=tex}\^{T `\times `{=tex}Y
-`\times `{=tex}X} \]
+ESA EarthCODE Hackathon 2026 · ESA-ESRIN, Frascati
 
--   **Time (T):** successive satellite acquisitions.
--   **Y:** rows in the projected spatial grid.
--   **X:** columns in the projected spatial grid.
+![Complexity-guided multi-resolution data cube](docs/images/hero_cube.png)
 
-Each horizontal image is one observation date. Stacking the images along
-the time axis creates the third dimension.
+| **143×** fewer feature values | **8.8×** faster window reads | **3.2×** smaller Zarr store | **0.629** overall accuracy (vs 0.595 native) |
+|:---:|:---:|:---:|:---:|
 
-The full multi-band dataset adds a spectral dimension:
+</div>
 
-\[ X `\in `{=tex}`\mathbb{R}`{=tex}\^{T `\times `{=tex}Y
-`\times `{=tex}X `\times `{=tex}C} \]
+---
 
-where (C) represents spectral bands such as B02, B03, B04, B08, B11 and
-B12.
+## Contents
 
-### 3D concept: space × space × time
+1. [Overview](#1-overview)
+2. [Problem statement](#2-problem-statement)
+3. [Concept](#3-concept)
+4. [Study area and data](#4-study-area-and-data)
+5. [Methodology](#5-methodology)
+6. [Results](#6-results)
+7. [Adaptive Zarr store](#7-adaptive-zarr-store)
+8. [Repository structure](#8-repository-structure)
+9. [Getting started](#9-getting-started)
+10. [Limitations and future work](#10-limitations-and-future-work)
+11. [Acknowledgements](#11-acknowledgements)
 
-``` text
-                    TIME
-                     ↑
-             ┌───────────────┐
-            /│              /│
-           / │  Date 3     / │
-          ┌───────────────┐  │
-          │  │            │  │
-          │  ├────────────│──┤
-          │ /  Date 2     │ /
-          │/              │/
-          └───────────────┘
-          ────────────────→ X
-         /
-        ↙ Y
+---
 
-Each horizontal slice = one spatial image at one date.
-The stack of slices = the temporal data cube.
-```
+## 1. Overview
 
-The project changes the **spatial representation** of local windows
-while retaining the time dimension. In other words, the intention is not
-to discard the temporal sequence: each allocated spatial tile should
-retain its observations through time.
+Sentinel-2 data cubes are normally stored at one spatial resolution everywhere. CG-MREC tests a different approach. The study area is split into **1.28 km windows**, the complexity of each window is measured, and each window is stored at **80, 160 or 320 m**. All **122 acquisitions** are kept in every window.
 
-## 3. Study area and input data
+The resulting cube is evaluated with a downstream crop-type classification experiment. The same U-Net is trained on native 10 m data and on the adaptive data.
 
-The prototype uses a Sentinel-2 L2A data cube with the following
-configuration:
+**Research question.** Can complexity-guided resolution allocation reduce data volume while preserving downstream classification performance?
 
-  Property                     Current configuration
-  ---------------------------- ----------------------------------
-  Time range                   1 March 2020 -- 31 December 2020
-  Number of dates              122
-  Native spatial resolution    10 m
-  Spatial dimensions           1000 × 1000 pixels
-  Approximate spatial extent   10 km × 10 km
-  CRS                          EPSG:3035
-  Spectral bands               B02, B03, B04, B08, B11, B12
-  Quality layer                SCL
-  Source format                Zarr
+---
 
-The original cube also contains the Scene Classification Layer (SCL). It
-is used to identify observations suitable for the complexity
-calculations and feature generation.
+## 2. Problem statement
 
-### SCL masking
+| Root cause | Consequence | Proposed approach |
+|---|---|---|
+| Conventional data cubes apply a single spatial resolution (10 m), irrespective of local landscape structure. | Homogeneous fields are oversampled: 4.5 GB for 100 km² and one season. Uniform coarsening instead degrades field boundaries and heterogeneous parcels. | Allocate resolution per window from measured spectral, spatial and temporal complexity, while retaining the full time series. |
 
-The primary valid-observation mask uses:
+---
 
--   **SCL 4:** vegetation
--   **SCL 5:** not vegetated / bare soil
+## 3. Concept
 
-Bare soil is retained because agricultural fields can be bare during
-sowing, harvesting or between crop-growth stages.
+### One cube, spatially adaptive resolution
 
-Clouds, cloud shadows, water and other unwanted classes are excluded
-from the primary mask. A pixel-level temporal eligibility threshold of
-at least **31 valid observations** was used in the primary complexity
-analysis.
+![Adaptive cube with mixed resolutions](docs/images/adaptive_cube.png)
 
-> The valid-observation mask is applied per acquisition. The
-> 31-observation threshold determines whether a pixel has sufficient
-> temporal coverage for the primary analysis. Pixels failing the
-> threshold should be treated as invalid, not as zero-complexity pixels.
+Each 1.28 km window is stored at the resolution it was allocated. The colours on the top face are the reference crop parcels. The side faces show the time axis, which is preserved in every window.
 
-## 4. Complexity-guided resolution allocation
+| Allocated resolution | Tile size per acquisition | Windows | Typical landscape |
+|---|---|---:|---|
+| **80 m** | 16 × 16 px | 20 | heterogeneous parcels, dense boundaries |
+| **160 m** | 8 × 8 px | 20 | intermediate complexity |
+| **320 m** | 4 × 4 px | 21 | large homogeneous fields |
 
-The study area is divided into non-overlapping **128 × 128 pixel
-windows** at the native 10 m grid.
+### One window at four spatial resolutions
 
-Each full window covers:
+![One window at four resolutions](docs/images/tiles_triptych.png)
 
-\[ 128 `\times 10`{=tex} = 1280 `\text{ m}`{=tex} \]
+| Native 10 m | 80 m | 160 m | 320 m |
+|:---:|:---:|:---:|:---:|
+| 122 × 128 × 128 | 122 × 16 × 16 | 122 × 8 × 8 | 122 × 4 × 4 |
+| 16,384 px per acquisition | 256 px | 64 px | 16 px |
 
-or approximately **1.28 km × 1.28 km**.
+> The 128 × 128 px window is the **allocation unit**, not the output pixel size. Aggregation is applied in space only.
 
-For each window, three indicators are calculated.
+---
 
-### 4.1 Spatial spectral complexity
+## 4. Study area and data
 
-Measures the spatial variation of spectral reflectance within a window.
+<table>
+<tr>
+<td width="58%">
 
--   Uses the six Sentinel-2 reflectance bands.
--   Calculates spatial variation across pixels.
--   Helps distinguish homogeneous areas from areas with stronger
-    spectral variation.
+| Component | Specification |
+|---|---|
+| Area | 10 × 10 km agricultural region, Flevoland, the Netherlands |
+| Imagery | Sentinel-2 L2A via CDSE STAC (`xcube-stac`) |
+| Period | 1 March – 31 December 2020, 122 acquisitions |
+| Grid | 1000 × 1000 px at 10 m, EPSG:3035 |
+| Bands | B02, B03, B04, B08, B11, B12 and SCL |
+| Reference | Dutch crop parcel registry 2020 (BRP), GeoParquet |
+| Classes | 20 most frequent crop types, rasterised to the S2 grid |
+| Labelled pixels | 582,216 |
 
-### 4.2 Spatial gradient complexity
+</td>
+<td width="42%">
 
-Measures local spatial changes in reflectance.
+![Crop reference map](docs/images/label_map.png)
+<sub>Reference labels with the 8 × 8 grid of analysis windows</sub>
 
--   Uses image gradients to capture local edges and transitions.
--   Higher values can indicate stronger spatial structure, boundaries or
-    texture.
--   Complements spectral variance because two windows can have similar
-    variance but different spatial arrangements.
+</td>
+</tr>
+</table>
 
-### 4.3 Temporal complexity
+Crop labels are categorical throughout. They use nearest-neighbour reprojection and majority aggregation, so class codes are never averaged.
 
-Measures how much reflectance changes over the available observation
-dates.
+---
 
--   Uses the time series for each valid pixel.
--   Calculates temporal standard deviation for each spectral band.
--   Aggregates the band-wise information to obtain a window-level
-    indicator.
+## 5. Methodology
 
-The temporal indicator is intended to capture changes through the
-growing season, rather than only the spatial appearance on one date.
+![Methodology flowchart](docs/images/methodology_flowchart.png)
 
-### 4.4 Integrated Complexity Score
+### 5.1 Clear-sky mask
 
-The three normalized indicators are combined using an equal-weight
-baseline:
+Only scene classification classes 4 (vegetation) and 5 (bare soil) are kept. Bare soil is retained on purpose, because fields are bare around sowing and harvest.
 
-\[ ICS(w) = `\frac{
-C_s(w) + C_g(w) + C_t(w)
-}{3}`{=tex} \]
+$$M_{t,y,x} = \mathbb{1}\left[\mathrm{SCL}_{t,y,x} \in \{4,5\}\right], \qquad N_{\mathrm{valid}}(y,x) = \sum_t M_{t,y,x} \geq 31$$
 
-where:
+| Minimum clear dates | Pixels kept | Coverage | Use |
+|---:|---:|---:|---|
+| 31 | 924,468 | 92.45% | primary |
+| 41 | 590,534 | 59.05% | sensitivity |
+| 49 | 61,297 | 6.13% | rejected |
 
--   (C_s) = normalized spatial spectral complexity
--   (C_g) = normalized spatial gradient complexity
--   (C_t) = normalized temporal complexity
--   \(w\) = spatial window
+### 5.2 Complexity indicators (per 128 × 128 window)
 
-The equal-weight score is an exploratory design choice, not a proven
-optimal weighting scheme.
+![Complexity computation](docs/images/complexity_detail.png)
 
-### 4.5 Assigning target resolution
+| Indicator | Captures | Definition |
+|---|---|---|
+| **Spectral heterogeneity** $C_s$ | within-window spectral dispersion | masked spatial variance per band and date, averaged over valid dates |
+| **Spatial gradient** $C_g$ | local reflectance transitions, field boundaries | mask-aware central-difference gradient magnitude |
+| **Temporal variability** $C_t$ | seasonal surface dynamics | per-pixel standard deviation through time, averaged per window |
 
-The current baseline uses quantile-based allocation:
+$$V_{t,c,w} = \frac{1}{N_{t,w}}\sum_{(y,x)\in w} M_{t,y,x}\left(X_{t,y,x,c}-\mu_{t,c,w}\right)^2$$
 
-1.  Rank valid windows by integrated complexity.
-2.  Divide the windows into low-, medium- and high-complexity groups.
-3.  Assign the target resolution:
+$$G = \sqrt{G_x^2 + G_y^2}, \qquad G_x = \frac{X_{x+1,y}-X_{x-1,y}}{2\Delta x}$$
 
-  Relative complexity     Assigned resolution
-  --------------------- ---------------------
-  Low                                   320 m
-  Medium                                160 m
-  High                                   80 m
+$$\sigma_c(y,x) = \sqrt{\frac{1}{N_{\mathrm{valid}}}\sum_t M_{t,y,x}\left(X_{t,y,x,c}-\bar{X}_{y,x,c}\right)^2}$$
 
-This creates a spatially adaptive resolution map: areas with higher
-measured complexity retain more detail, while lower-complexity areas are
-represented more coarsely.
+Each indicator is min-max normalised per band and averaged over the six bands. A date counts for a window only if at least 25% of its pixels are valid.
 
-## 5. From a 128 × 128 window to an adaptive tile
+<table>
+<tr>
+<td width="50%">
 
-The target resolution is applied by spatial aggregation of native 10 m
-pixels.
+| Pair | Pearson r | Spearman ρ |
+|---|---:|---:|
+| spectral – gradient | −0.137 | −0.141 |
+| spectral – temporal | 0.565 | 0.480 |
+| gradient – temporal | −0.660 | −0.566 |
 
-  -----------------------------------------------------------------------
-  Target resolution      Native pixels combined    Output tile for a full
-                                                         128 × 128 window
-  ------------------- ------------------------- -------------------------
-  80 m                                    8 × 8                   16 × 16
+None of the indicators is redundant, so all three are retained.
 
-  160 m                                 16 × 16                     8 × 8
+</td>
+<td width="50%">
 
-  320 m                                 32 × 32                     4 × 4
-  -----------------------------------------------------------------------
+![Indicator correlations](docs/images/indicator_correlations.png)
 
-For continuous reflectance variables, the current aggregation approach
-uses block means. Categorical variables such as SCL must not be
-averaged; they require a categorical aggregation rule such as
-mode/majority.
+</td>
+</tr>
+</table>
 
-### Important distinction
+**Worked examples.** Different indicators drive different windows (real values from the run):
 
-A 128 × 128 window is the **allocation unit**, not the output pixel
-size.
+![Worked examples](docs/images/indicator_examples.png)
 
-For example, a 128 × 128 window assigned 80 m resolution becomes a 16 ×
-16 spatial tile for each acquisition. The time dimension remains 122
-observations.
+### 5.3 Integrated Complexity Score and allocation
 
-The adaptive representation is therefore a collection of tiles at
-different spatial resolutions. It is not one ordinary, uniformly spaced
-raster grid.
+$$\mathrm{ICS}(w) = \frac{C_s(w) + C_g(w) + C_t(w)}{3}$$
 
-## 6. Current adaptive Zarr layout
+<table>
+<tr>
+<td width="45%">
 
-The generated adaptive cube is stored in Zarr groups organised by target
-resolution and spatial-window identifier.
+![Resolution allocation map](docs/images/allocation_map.png)
 
-Conceptual layout:
+</td>
+<td width="55%">
 
-``` text
+The 61 valid windows are split into terciles of the ICS (equal weights as a baseline):
+
+| Resolution | Rule | Windows | Mean ICS |
+|---|---|---:|---:|
+| 80 m | ICS > 0.477 | 20 | 0.534 |
+| 160 m | 0.402 < ICS ≤ 0.477 | 20 | 0.442 |
+| 320 m | ICS ≤ 0.402 | 21 | 0.308 |
+
+An equal-interval split (11 / 31 / 19 windows) is kept as a sensitivity analysis. Three windows lacked enough valid observations and were excluded.
+
+</td>
+</tr>
+</table>
+
+### 5.4 Aggregation
+
+$$\bar{X}_{i,j} = \frac{1}{f^2}\sum_{a=0}^{f-1}\sum_{b=0}^{f-1} X_{fi+a,\,fj+b}, \qquad f \in \{8, 16, 32\}$$
+
+- **Continuous variables** (reflectance, indices): block mean
+- **Categorical variables** (crop labels, SCL): majority class
+
+### 5.5 Downstream evaluation
+
+![U-Net configuration](docs/images/unet_architecture.png)
+
+The 122 dates are summarised into 33 feature channels, so the model is a **2D U-Net** on a 33 × 128 × 128 tensor, not a 3D CNN. It uses 3 × 3 convolutions with BatchNorm and ReLU, 2 × 2 max-pooling, 2 × 2 transposed convolutions and a 1 × 1 head, about 4.4 M parameters in total.
+
+| Setting | Value |
+|---|---|
+| Features | 33 channels at 10 m: 6 band medians, 9 index medians (NDVI, EVI, SAVI, GNDVI, NDMI, MNDWI, NBR, NBR2, BSI), p10 / p90 / std of 5 indices, seasonal NDVI medians |
+| Experiment A | native 10 m features |
+| Experiment B | the same features, aggregated per window according to the allocation |
+| Model | U-Net, 4 levels (24 → 384 channels), identical for A and B |
+| Split | 39 complete windows, 27 / 6 / 6, stratified by tile resolution |
+| Training | AdamW (lr 1e-3, weight decay 1e-4), batch 8, up to 80 epochs, early stopping (patience 12), ReduceLROnPlateau, class-weighted cross-entropy, train-only normalisation |
+| Evaluation | both experiments scored on the same allocated grid (558 px) |
+
+Indices are computed **before** aggregation, so A and B use exactly the same features.
+
+---
+
+## 6. Results
+
+### 6.1 Data efficiency
+
+![Efficiency results](docs/images/efficiency_results.png)
+
+| Metric | Native 10 m | Adaptive | Change |
+|---|---:|---:|---:|
+| Feature values (39 windows) | 21,086,208 | 147,312 | −99.3% (143×) |
+| Mean read time per window | 8.73 s | 0.99 s | −88.6% |
+| Zarr storage | 4.49 GB | 1.39 GB | −69% |
+
+The storage gain is smaller than the reduction in values because many small tiles add chunk and metadata overhead.
+
+### 6.2 Crop-type classification
+
+![Classification results](docs/images/classification_results.png)
+
+| Experiment | Overall accuracy | Macro F1 | Weighted F1 |
+|---|---:|---:|---:|
+| A · native 10 m | 0.595 | **0.435** | 0.593 |
+| B · adaptive 80/160/320 m | **0.629** | 0.355 | **0.610** |
+
+Overall accuracy is maintained, but minority classes are affected: macro F1 drops by 0.08. The 80 m windows gain the most, and the 320 m windows lose the most.
+
+![Per-class F1](docs/images/per_class_f1.png)
+
+The adaptive input does better on several frequent classes (2, 4, 6, 10) and worse on minority classes (7, 9, 11, 12). Classes 13–20 are rare or absent in the test windows.
+
+> **Evaluation protocol.** Both experiments are trained on the same coarse target. Predictions are reduced by block mode to each window's allocated grid. The references are majority-aggregated labels, not independently surveyed ground truth at 80, 160 or 320 m.
+
+### 6.3 Scope of evidence
+
+| Supported by the current run | Not yet established |
+|---|---|
+| Overall accuracy 62.9% (adaptive) vs 59.5% (native) | Generalisation beyond this small test sample |
+| Macro F1 0.355 (adaptive) vs 0.435 (native) | Statistical superiority of adaptive over native |
+| Measured read time −88.6% and Zarr size −69% | Optimality of equal weights and tercile thresholds |
+| 61 windows allocated 20 / 20 / 21 | Accuracy at 10 m from the coarse evaluation |
+
+**Take-home message:** spatial resolution is a design variable, not a fixed property of a data cube.
+
+---
+
+## 7. Adaptive Zarr store
+
+```text
 CG_MREC_adaptive_cube.zarr/
-│
 ├── resolution_80/
-│   ├── window_0_3/
-│   ├── window_1_5/
+│   ├── window_0_3/        (time: 122, y: 16, x: 16)
 │   └── ...
-│
 ├── resolution_160/
-│   ├── window_0_0/
-│   ├── window_7_2/
+│   ├── window_1_4/        (time: 122, y: 8,  x: 8)
 │   └── ...
-│
 └── resolution_320/
-    ├── window_0_0/
-    ├── window_6_0/
+    ├── window_0_2/        (time: 122, y: 4,  x: 4)
     └── ...
 ```
 
-Each window group contains its spatial tile data and coordinates. For
-example, a full 80 m tile has dimensions:
+Every tile is self-describing. Its attributes are `window_y`, `window_x`, `target_resolution_m`, `aggregation_factor`, `native_resolution_m`, the CRS and its coordinates. The original cube is left unchanged.
 
-``` text
-(time: 122, y: 16, x: 16)
+---
+
+## 8. Repository structure
+
+```text
+.
+├── final_notebooks/
+│   ├── 1.Fevo_data_extraction.ipynb                       # cube generation with xcube-multistore
+│   ├── 2.Fevo_Adaptive Spatial Resolution.ipynb           # masking, indicators, ICS, allocation, adaptive Zarr
+│   ├── 3.Fevo_CG_MREC_UNet_2020_Expanded_Indices (1).ipynb  # features, U-Net experiments A and B, benchmarks
+│   └── config.yml                                         # data-store configuration
+├── data/
+│   └── crop_type_2020_top20_labels.tif                    # rasterised reference labels (20 classes)
+├── contributor_folders/                                   # individual working notebooks
+└── docs/images/                                           # figures used in this README
 ```
 
-A full 160 m tile has:
+---
 
-``` text
-(time: 122, y: 8, x: 8)
-```
+## 9. Getting started
 
-A full 320 m tile has:
+1. **Environment.** Use the DeepESDL hackathon environment, or install `xcube`, `xcube-stac`, `xcube-multistore`, `xarray`, `zarr`, `rasterio`, `scikit-learn` and `torch`.
+2. **Credentials.** Generate CDSE S3 keys and add them to `config.yml` under `stac-store`. Do not commit credentials.
+3. **Build the cube.** Run notebook `1` to write `bucket/design_cube/sen2.zarr`.
+4. **Build the adaptive cube.** Run notebook `2` to compute the indicators, the ICS, the allocation and `CG_MREC_adaptive_cube.zarr`.
+5. **Evaluate.** Run notebook `3` to train experiments A and B and write the metrics, prediction GeoTIFFs and benchmark CSVs.
 
-``` text
-(time: 122, y: 4, x: 4)
-```
+Study area (EPSG:3035): `bbox = [4015480, 3274360, 4025480, 3284360]`, 2020-03-01 to 2020-12-31.
 
-The exact groups present depend on the allocation table. The allocation
-table can be reconstructed from the group names and resolution directory
-names.
+---
 
-**Note:** the current adaptive Zarr stores the aggregated spectral-band
-tiles created by the chunk-generation workflow. Derived indices for the
-U-Net experiment are calculated from the original masked reflectance
-cube and then aggregated according to the same allocation.
+## 10. Limitations and future work
 
-## 7. Downstream evaluation: U-Net crop classification
+**Limitations**
 
-The next stage tests whether the adaptive representation can support a
-downstream machine-learning task.
+- Small test set (6 windows, 558 px); no significance testing
+- A random window split may introduce spatial autocorrelation
+- Reduced performance on minority classes (macro F1 −0.08)
+- Equal weights and tercile thresholds are untuned baselines
+- Experiment B is upsampled back to 128 × 128 for the U-Net
 
-Two experiments are planned.
+**Future work**
 
-### Experiment A --- Original native-resolution data
+- Publish the adaptive cube in the EarthCODE Open Science Catalogue (STAC, Zarr)
+- Extend to larger areas with geographically independent validation
+- Optimise indicator weights and thresholds against downstream performance
+- Develop multi-scale architectures that read adaptive tiles without upsampling
+- Use larger Zarr chunks to reduce per-tile storage overhead
 
--   Input: original Sentinel-2 cube at 10 m.
--   Apply the SCL mask.
--   Derive spectral and vegetation features.
--   Train a U-Net on spatial patches.
+---
 
-### Experiment B --- Complexity-guided adaptive data
+## 11. Acknowledgements
 
--   Use the same original imagery and SCL mask.
--   Calculate the same feature channels at native resolution first.
--   Aggregate features within each 128 × 128 window using its assigned
-    resolution.
--   Train the same U-Net architecture on the adaptive representation.
+Developed during the **ESA EarthCODE Hackathon 2026** at ESA-ESRIN, using DeepESDL and the xcube ecosystem.
+Sentinel-2 data: Copernicus Data Space Ecosystem. Crop reference data: Basisregistratie Gewaspercelen (BRP), the Netherlands.
 
-### Planned feature channels
+**Team:** Kalyani Khamgaonkar · [team members]
 
-The current notebook derives temporal summaries from:
-
-**Original reflectance bands** - B02 --- Blue - B03 --- Green - B04 ---
-Red - B08 --- Near infrared - B11 --- SWIR 1 - B12 --- SWIR 2
-
-**Vegetation and spectral indices** - NDVI - EVI - SAVI - GNDVI - NDMI -
-MNDWI - NBR
-
-**Additional temporal summaries** - NDVI 10th percentile - NDVI 90th
-percentile - NDVI standard deviation
-
-The intended feature stack has 16 channels.
-
-### Resolution-aware comparison
-
-The two experiments must be evaluated on a comparable spatial support.
-
-For the adaptive experiment, predictions and reference labels are
-compared at the corresponding allocated tile resolution. The reference
-crop labels are aggregated categorically using majority class, not by
-averaging class codes.
-
-The comparison should report:
-
--   Overall accuracy
--   Macro F1-score
--   Per-class precision, recall and F1
--   Performance by allocated resolution (80 m, 160 m and 320 m)
-
-The purpose is to test the trade-off between spatial detail and
-downstream classification performance.
-
-> **Temporal label caveat:** the Sentinel-2 imagery is from 2020,
-> whereas the supplied EUCropMap product is from 2022. Crop rotation and
-> land-use change can create label mismatch. Results should therefore be
-> treated as a prototype comparison, not as a temporally matched
-> benchmark, unless label stability is independently verified.
-
-## 8. Repository and notebook workflow
-
-The project workflow is organised into the following stages:
-
-1.  **Load the original cube** --- open the Sentinel-2 Zarr dataset.
-2.  **Inspect SCL** --- examine class distribution and valid-observation
-    coverage.
-3.  **Calculate complexity indicators** --- spectral, gradient and
-    temporal.
-4.  **Integrate complexity** --- normalize indicators and calculate the
-    ICS.
-5.  **Allocate resolutions** --- assign 80 m, 160 m or 320 m to each 128
-    × 128 window.
-6.  **Generate adaptive tiles** --- aggregate the original time series
-    by allocated resolution.
-7.  **Prepare classification features** --- calculate spectral and
-    vegetation summaries.
-8.  **Align crop labels** --- reproject the crop map to the Sentinel-2
-    grid using nearest-neighbour resampling.
-9.  **Train Experiment A and B** --- keep the U-Net architecture and
-    evaluation design consistent.
-10. **Compare results** --- report classification quality and
-    performance by resolution.
-
-## 9. Reproducibility and methodological cautions
-
--   Keep the original Sentinel-2 cube unchanged; create adaptive outputs
-    in a separate Zarr store.
--   Keep the CRS, spatial transform, time coordinates and tile origin
-    metadata with every output tile.
--   Do not average categorical labels or SCL codes.
--   Do not replace missing observations with zero reflectance.
--   Apply the same SCL masking logic to both experiments.
--   Fit feature normalization using training data only, then apply the
-    same scaling to validation and test data and to both experiments.
--   Keep spatial windows disjoint between training, validation and test
-    sets. For final evaluation, consider geographically separated blocks
-    to reduce spatial leakage.
--   Exclude partial boundary windows consistently in both experiments
-    unless a deliberate edge-window strategy is implemented.
--   Record the allocation table, feature list, random seed, model
-    configuration and package versions.
--   Quantile-based resolution allocation is a baseline. Compare it with
-    alternative allocation strategies and validate it against downstream
-    performance.
-
-## 10. Current status
-
-  -----------------------------------------------------------------------
-  Component                           Status
-  ----------------------------------- -----------------------------------
-  Sentinel-2 source cube              Loaded and inspected
-
-  SCL-based valid-observation         Completed
-  analysis                            
-
-  128 × 128 spatial-window design     Defined
-
-  Spectral, gradient and temporal     Calculated
-  complexity                          
-
-  Integrated Complexity Score         Calculated
-
-  80 m / 160 m / 320 m allocation     Generated
-
-  Adaptive Zarr tiles                 Generated
-
-  Crop-map alignment                  U-Net workflow prepared; verify
-                                      overlap and class distribution
-
-  Vegetation feature generation       Notebook implementation prepared
-
-  U-Net Experiment A vs B             Pending successful execution and
-                                      validation
-  -----------------------------------------------------------------------
-
-## 11. Intended contribution
-
-The project investigates a practical question:
-
-**Can spatial resolution in an EO data cube be allocated according to
-local spatial and temporal complexity, while preserving useful
-information for downstream machine-learning tasks?**
-
-Rather than assuming that one spatial resolution is suitable everywhere,
-the approach explores a tile-based representation in which the spatial
-detail varies according to measured complexity.
-
-The U-Net comparison is the downstream test of whether this
-representation is useful, and what accuracy--resolution trade-offs it
-introduces.
-
-------------------------------------------------------------------------
-
-*Project: Complexity-Guided Multi-Resolution EO Cube (CG-MREC)*\
-*Input data: Sentinel-2 L2A time series and EUCropMap crop labels*\
-*Primary CRS: EPSG:3035*
+Licensed under the terms in [LICENSE](LICENSE).
